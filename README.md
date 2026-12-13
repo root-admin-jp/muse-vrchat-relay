@@ -38,6 +38,19 @@ python3 make_key.py
 python3 relay.py   # 既定で待ち行列方式（RELAY_BACKEND=queue）
 ```
 
+## セッションの開始・終了
+
+中継アプリはMuseを起動できない。開始・終了はMuse側（チャット）で対応する。
+
+- 開始: 本人がチャットで「VRChat始める」等と伝える → Museがセッションループを開始し、
+  `POST /session/start` してから `GET /queue/next` のポーリングを続ける（ポーリング自体が生存確認になる）
+- 終了: 本人がチャットで伝えるか、VRChat内で「終わり」と言う → Museが挨拶を返して
+  `POST /session/end` し、ループを止める
+- 接続状態は `GET /health` の `session_active` / `agent_connected` で確認できる
+- Museが接続していない間に話しかけると、タイムアウト待ちではなく
+  「今はMuseが接続してないよ」と即座に返る
+- 90秒以上ポーリングが途絶えたら、Museは居ないものとして扱う
+
 ## 制約
 
 - Museは常時接続のAPIではないため、遊ぶ間はセッションループを回し続ける必要がある
