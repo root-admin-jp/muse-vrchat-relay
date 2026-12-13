@@ -33,7 +33,8 @@ def call(method, path, key, payload=None):
 def main():
     env = dict(os.environ, RELAY_BACKEND="queue", RELAY_PORT=PORT,
                RELAY_API_KEY="test-relay-key", AGENT_API_KEY="test-agent-key",
-               RELAY_QUEUE_TIMEOUT="15")
+               RELAY_QUEUE_TIMEOUT="15",
+               RELAY_SESSION_IDLE_TIMEOUT="3")
     proc = subprocess.Popen([sys.executable, str(ROOT / "relay.py")],
                             cwd=ROOT, env=env,
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -88,6 +89,15 @@ def main():
         status, data = call("POST", "/v1/chat/completions", "test-relay-key",
                             {"messages": [{"role": "user", "content": "まだいる？"}]})
         assert "接続してない" in data["choices"][0]["message"]["content"], data
+
+        # Idle timeout: no speech for longer than the limit auto-ends
+        # the session and tells the Muse loop to stop.
+        status, data = call("POST", "/session/start", "test-agent-key", {})
+        assert status == 200 and data["session_active"], data
+        time.sleep(3.3)
+        status, data = call("GET", "/queue/next?wait=0", "test-agent-key")
+        assert status == 200 and data.get("session_ended"), data
+        assert data.get("reason") == "idle_timeout", data
 
         print("smoke test ok")
     finally:
