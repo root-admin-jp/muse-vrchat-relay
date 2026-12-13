@@ -53,6 +53,16 @@ def main():
                          {"messages": [{"role": "user", "content": "hi"}]})
         assert status == 401, status
 
+        # Before the session starts, the client gets a clear message
+        # instead of waiting for a timeout.
+        status, data = call("POST", "/v1/chat/completions", "test-relay-key",
+                            {"messages": [{"role": "user", "content": "いる？"}]})
+        assert status == 200, data
+        assert "接続してない" in data["choices"][0]["message"]["content"], data
+
+        status, data = call("POST", "/session/start", "test-agent-key", {})
+        assert status == 200 and data["agent_connected"], data
+
         result = {}
 
         def client():
@@ -73,6 +83,12 @@ def main():
         status, data = result["value"]
         assert status == 200, data
         assert data["choices"][0]["message"]["content"] == "おかえり", data
+        status, data = call("POST", "/session/end", "test-agent-key", {})
+        assert status == 200 and not data["session_active"], data
+        status, data = call("POST", "/v1/chat/completions", "test-relay-key",
+                            {"messages": [{"role": "user", "content": "まだいる？"}]})
+        assert "接続してない" in data["choices"][0]["message"]["content"], data
+
         print("smoke test ok")
     finally:
         proc.terminate()
