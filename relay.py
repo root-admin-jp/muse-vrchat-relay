@@ -33,6 +33,7 @@ HOST = os.environ.get("RELAY_HOST", "127.0.0.1")
 PORT = int(os.environ.get("RELAY_PORT", "8787"))
 BACKEND = os.environ.get("RELAY_BACKEND", "queue")  # queue | mock
 QUEUE_TIMEOUT = float(os.environ.get("RELAY_QUEUE_TIMEOUT", "120"))
+SESSION_IDLE_TIMEOUT = float(os.environ.get("RELAY_SESSION_IDLE_TIMEOUT", "1800"))
 
 
 def load_key(name):
@@ -55,7 +56,8 @@ claimed = {}   # id -> item dict (Muse is composing the reply)
 # The relay cannot start Muse. Muse starts the session from chat
 # (POST /session/start, or simply by polling /queue/next) and ends it
 # with POST /session/end. Polling doubles as a heartbeat.
-session = {"active": False, "started_at": None, "last_agent_seen": None}
+session = {"active": False, "started_at": None, "last_agent_seen": None,
+           "last_activity": None, "ended": False}
 AGENT_STALE_AFTER = 90  # seconds without a poll -> agent considered gone
 
 
@@ -63,18 +65,38 @@ def touch_agent():
     session["last_agent_seen"] = time.time()
 
 
+def expire_if_idle():
+    """Auto-end the session after SESSION_IDLE_TIMEOUT without speech.
+
+    Agent polling is a heartbeat, not activity: only the user's speech
+    (and session start) resets the idle clock.
+    """
+    if (session["active"] and session["last_activity"]
+            and time.time() - session["last_activity"] > SESSION_IDLE_TIMEOUT):
+        session["active"] = False
+        session["started_at"] = None
+        session["ended"] = True
+        return True
+    return False
+
+
 def agent_connected():
+    expire_if_idle()
     seen = session["last_agent_seen"]
     return bool(session["active"] and seen
                 and time.time() - seen < AGENT_STALE_AFTER)
 
 
 def session_status():
+    expire_if_idle()
     seen = session["last_agent_seen"]
+    last = session["last_activity"]
     return {"session_active": session["active"],
             "agent_connected": agent_connected(),
             "agent_last_seen_ago": (round(time.time() - seen, 1)
-                                    if seen else None)}
+                                    if seen else None),
+            "idle_seconds": (round(time.time() - last, 1) if last else None),
+            "idle_timeout_seconds": SESSION_IDLE_TIMEOUT}
 
 
 def log_turn(user_text, reply_text):
@@ -139,9 +161,17 @@ class Handler(BaseHTTPRequestHandler):
             if not self.token_ok(AGENT_KEY):
                 return self.send_json(401, {"error": "invalid agent key"})
             touch_agent()
+            if expire_if_idle():
+                return self.send_json(200, {"item": None,
+                                            "session_ended": True,
+                                            "reason": "idle_timeout"})
+            if session["ended"]:
+                return self.send_json(200, {"item": None,
+                                            "session_ended": True})
             if not session["active"]:
                 session["active"] = True
                 session["started_at"] = time.time()
+                session["last_activity"] = time.time()
             wait = min(float(parse_qs(parsed.query).get("wait", ["25"])[0]), 55)
             deadline = time.time() + wait
             with cond:
@@ -166,9 +196,12 @@ class Handler(BaseHTTPRequestHandler):
             touch_agent()
             if path == "/session/start":
                 session["active"] = True
+                session["ended"] = False
                 session["started_at"] = time.time()
+                session["last_activity"] = time.time()
             else:
                 session["active"] = False
+                session["ended"] = True
                 session["started_at"] = None
                 with cond:
                     waiting = list(pending.values()) + list(claimed.values())
@@ -202,6 +235,7 @@ class Handler(BaseHTTPRequestHandler):
             req = self.read_json()
         except Exception:
             return self.send_json(400, {"error": "invalid json"})
+        session["last_activity"] = time.time()
         messages = req.get("messages") or []
         user_text = next((m.get("content", "") for m in reversed(messages)
                           if m.get("role") == "user"), "")
