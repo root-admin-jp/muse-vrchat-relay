@@ -51,6 +51,31 @@ cond = threading.Condition()
 pending = {}   # id -> item dict (waiting for Muse to claim)
 claimed = {}   # id -> item dict (Muse is composing the reply)
 
+# --- session state ---------------------------------------------------------
+# The relay cannot start Muse. Muse starts the session from chat
+# (POST /session/start, or simply by polling /queue/next) and ends it
+# with POST /session/end. Polling doubles as a heartbeat.
+session = {"active": False, "started_at": None, "last_agent_seen": None}
+AGENT_STALE_AFTER = 90  # seconds without a poll -> agent considered gone
+
+
+def touch_agent():
+    session["last_agent_seen"] = time.time()
+
+
+def agent_connected():
+    seen = session["last_agent_seen"]
+    return bool(session["active"] and seen
+                and time.time() - seen < AGENT_STALE_AFTER)
+
+
+def session_status():
+    seen = session["last_agent_seen"]
+    return {"session_active": session["active"],
+            "agent_connected": agent_connected(),
+            "agent_last_seen_ago": (round(time.time() - seen, 1)
+                                    if seen else None)}
+
 
 def log_turn(user_text, reply_text):
     rec = {"ts": time.time(), "user": user_text, "assistant": reply_text}
@@ -103,7 +128,8 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/health":
             with cond:
                 n = len(pending) + len(claimed)
-            return self.send_json(200, {"ok": True, "backend": BACKEND, "queued": n})
+            return self.send_json(200, {"ok": True, "backend": BACKEND,
+                                        "queued": n, **session_status()})
         if path == "/v1/models":
             if not self.token_ok(RELAY_KEY):
                 return self.send_json(401, {"error": "invalid relay key"})
@@ -112,6 +138,10 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/queue/next":
             if not self.token_ok(AGENT_KEY):
                 return self.send_json(401, {"error": "invalid agent key"})
+            touch_agent()
+            if not session["active"]:
+                session["active"] = True
+                session["started_at"] = time.time()
             wait = min(float(parse_qs(parsed.query).get("wait", ["25"])[0]), 55)
             deadline = time.time() + wait
             with cond:
@@ -130,6 +160,24 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = urlparse(self.path).path.rstrip("/")
+        if path in ("/session/start", "/session/end"):
+            if not self.token_ok(AGENT_KEY):
+                return self.send_json(401, {"error": "invalid agent key"})
+            touch_agent()
+            if path == "/session/start":
+                session["active"] = True
+                session["started_at"] = time.time()
+            else:
+                session["active"] = False
+                session["started_at"] = None
+                with cond:
+                    waiting = list(pending.values()) + list(claimed.values())
+                    pending.clear()
+                    claimed.clear()
+                for item in waiting:
+                    item["reply"] = "今日はここまで。またね。"
+                    item["done"].set()
+            return self.send_json(200, {"ok": True, **session_status()})
         if path == "/queue/reply":
             if not self.token_ok(AGENT_KEY):
                 return self.send_json(401, {"error": "invalid agent key"})
@@ -137,6 +185,7 @@ class Handler(BaseHTTPRequestHandler):
                 req = self.read_json()
             except Exception:
                 return self.send_json(400, {"error": "invalid json"})
+            touch_agent()
             with cond:
                 item = claimed.pop(req.get("id", ""), None)
             if item is None:
@@ -159,6 +208,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if BACKEND == "mock":
                 reply = f"（中継テスト中）聞こえてるよ。「{user_text}」って言ったね。"
+            elif not agent_connected():
+                reply = "今はMuseが接続してないよ。チャットで呼んでね。"
             else:
                 reply = queue_reply(messages, user_text)
         except TimeoutError:
