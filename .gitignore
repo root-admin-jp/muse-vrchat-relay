@@ -3,3 +3,6 @@
 transcript.jsonl
 __pycache__/
 *.pyc
+.venv/
+models/
+*.log
