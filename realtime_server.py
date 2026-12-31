@@ -71,13 +71,24 @@ SAMPLE_RATE = 24000
 FRAME_MS = 20
 FRAME_SAMPLES = SAMPLE_RATE * FRAME_MS // 1000          # 480
 FRAME_BYTES = FRAME_SAMPLES * 2                          # PCM16
-VAD_RMS_THRESHOLD = float(os.environ.get("VAD_RMS_THRESHOLD", "500"))
+# Two-level VAD: a higher threshold to *start* speech (reject noise)
+# and a lower one to *continue* it, so quiet sentence tails are not
+# cut off. Both adapt to the measured noise floor (see RealtimeSession).
+# 2026-12-30 real session: fixed RMS 500 cut utterances to 0.9-1.5s
+# and dropped several fragments as too short.
+VAD_RMS_THRESHOLD = float(os.environ.get("VAD_RMS_THRESHOLD", "300"))
+VAD_RMS_CONTINUE = float(os.environ.get("VAD_RMS_CONTINUE", "150"))
 # 600ms: 500ms split 3/5 synthetic sentences at natural pauses, 600ms
-# split 1/5, 800ms none (2026-12-29 bench). The app asks for 350ms but
-# the server decides.
+# split 1/5, 800ms none (2026-12-29 bench). Short fragments are now
+# held briefly and merged with what follows (MERGE_WAIT_MS), which
+# covers the remaining splits without delaying long utterances.
 VAD_SILENCE_MS = int(os.environ.get("VAD_SILENCE_MS", "600"))
 VAD_PREFIX_MS = 300
-MIN_SPEECH_MS = 300
+MIN_SPEECH_MS = int(os.environ.get("MIN_SPEECH_MS", "120"))
+# Voiced time below this is treated as a fragment: hold it for
+# MERGE_WAIT_MS and prepend it to the next utterance if one starts.
+SHORT_FRAGMENT_MS = int(os.environ.get("SHORT_FRAGMENT_MS", "1500"))
+MERGE_WAIT_MS = int(os.environ.get("MERGE_WAIT_MS", "700"))
 MAX_UTTERANCE_MS = 60_000
 
 NOT_CONNECTED = "今はMuseが接続してないよ。チャットで呼んでね。"
@@ -111,16 +122,22 @@ _whisper_lock = threading.Lock()
 
 
 def get_whisper():
+    # Load under the same lock transcribe() uses, so the warm-up
+    # thread and a first utterance cannot load the model twice and
+    # contend for CPU.
     global _whisper
     if _whisper is None:
-        from faster_whisper import WhisperModel
-        t0 = time.time()
-        _whisper = WhisperModel(
-            WHISPER_MODEL, device="cpu", compute_type=WHISPER_COMPUTE,
-            cpu_threads=WHISPER_THREADS,
-            download_root=str(HERE / "models"))
-        log(f"whisper {WHISPER_MODEL}/{WHISPER_COMPUTE} loaded "
-            f"in {time.time() - t0:.1f}s")
+        with _whisper_lock:
+            if _whisper is None:
+                from faster_whisper import WhisperModel
+                t0 = time.time()
+                _whisper = WhisperModel(
+                    WHISPER_MODEL, device="cpu",
+                    compute_type=WHISPER_COMPUTE,
+                    cpu_threads=WHISPER_THREADS,
+                    download_root=str(HERE / "models"))
+                log(f"whisper {WHISPER_MODEL}/{WHISPER_COMPUTE} loaded "
+                    f"in {time.time() - t0:.1f}s")
     return _whisper
 
 
@@ -129,8 +146,9 @@ def trim_silence(pcm16: bytes, keep_ms=100) -> bytes:
     so STT does not spend time on ~0.9s of silence."""
     frame = FRAME_BYTES
     n = len(pcm16) // frame
+    # Use the lower continue threshold so quiet tails survive trimming.
     loud = [i for i in range(n)
-            if rms_pcm16(pcm16[i * frame:(i + 1) * frame]) > VAD_RMS_THRESHOLD]
+            if rms_pcm16(pcm16[i * frame:(i + 1) * frame]) > VAD_RMS_CONTINUE]
     if not loud:
         return pcm16
     keep = keep_ms // FRAME_MS
@@ -150,8 +168,18 @@ def transcribe(pcm16_24k: bytes) -> str:
     audio = np.concatenate([audio[:, 0:1],
                             (audio[:, 1:2] + audio[:, 2:3]) / 2], axis=1)
     audio = audio.reshape(-1).copy()
+    # Gain-normalize quiet speech: whisper accuracy drops on low-level
+    # audio. Scale peak up to ~0.7, capped so noise is not exploded.
+    peak = float(np.max(np.abs(audio))) if len(audio) else 0.0
+    gain = 1.0
+    if 0.01 < peak < 0.35:
+        gain = min(0.7 / peak, 8.0)
+        audio = np.clip(audio * gain, -1.0, 1.0)
+    log(f"STT input peak={peak:.3f} gain={gain:.1f}x "
+        f"dur={len(audio) / 16000:.1f}s")
+    model = get_whisper()
     with _whisper_lock:
-        segments, _info = get_whisper().transcribe(
+        segments, _info = model.transcribe(
             audio, language="ja", beam_size=WHISPER_BEAM,
             vad_filter=False, condition_on_previous_text=False,
             without_timestamps=True, initial_prompt=WHISPER_PROMPT or None)
@@ -401,8 +429,27 @@ class RealtimeSession:
         self.in_speech = False
         self.silence_ms = 0
         self.speech_ms = 0
+        self.voiced_ms = 0
         self.audio_ms = 0
         self.item_id = None
+        # Adaptive noise floor (EMA of frame RMS while not in speech)
+        self.noise_rms = 50.0
+        self.rms_max = 0.0
+        self.rms_voiced_sum = 0.0
+        self.rms_voiced_n = 0
+        # Short fragment held for merging with the next utterance
+        self.fragment = None        # dict(pcm, item_id, voiced_ms, stats)
+        self.fragment_timer = None
+        self.merge_count = 0
+        self.vad_lock = threading.Lock()
+
+    def thresholds(self):
+        """(start, continue) RMS thresholds adapted to the noise floor."""
+        start = max(200.0, min(VAD_RMS_THRESHOLD * 2,
+                               max(VAD_RMS_THRESHOLD, self.noise_rms * 4)))
+        cont = max(100.0, min(start * 0.6,
+                              max(VAD_RMS_CONTINUE, self.noise_rms * 2.5)))
+        return start, cont
 
     # -- outgoing response -------------------------------------------------
     def speak(self, text):
@@ -500,44 +547,119 @@ class RealtimeSession:
 
     # -- incoming audio / VAD ----------------------------------------------
     def on_audio(self, pcm: bytes):
-        data = self.leftover + pcm
-        n = len(data) // FRAME_BYTES * FRAME_BYTES
-        self.leftover = data[n:]
-        for i in range(0, n, FRAME_BYTES):
-            frame = data[i:i + FRAME_BYTES]
-            self.audio_ms += FRAME_MS
-            loud = rms_pcm16(frame) > VAD_RMS_THRESHOLD
-            if not self.in_speech:
-                self.pre.append(frame)
-                if loud:
-                    self.in_speech = True
-                    self.silence_ms = 0
-                    self.speech_ms = FRAME_MS
-                    self.speech = bytearray(b"".join(self.pre))
+        with self.vad_lock:
+            data = self.leftover + pcm
+            n = len(data) // FRAME_BYTES * FRAME_BYTES
+            self.leftover = data[n:]
+            for i in range(0, n, FRAME_BYTES):
+                self._on_frame(data[i:i + FRAME_BYTES])
+
+    def _on_frame(self, frame: bytes):
+        self.audio_ms += FRAME_MS
+        rms = rms_pcm16(frame)
+        start_thr, cont_thr = self.thresholds()
+        if not self.in_speech:
+            self.pre.append(frame)
+            if rms > start_thr:
+                self.in_speech = True
+                self.silence_ms = 0
+                self.speech_ms = FRAME_MS
+                self.voiced_ms = FRAME_MS
+                self.rms_max = rms
+                self.rms_voiced_sum = rms
+                self.rms_voiced_n = 1
+                self.speech = bytearray(b"".join(self.pre))
+                if self.fragment is not None:
+                    # Merge: prepend the held fragment (with a short
+                    # gap) and keep its item; no second speech_started.
+                    if self.fragment_timer:
+                        self.fragment_timer.cancel()
+                        self.fragment_timer = None
+                    frag = self.fragment
+                    self.fragment = None
+                    gap = b"\x00\x00" * (SAMPLE_RATE // 5)  # 200ms
+                    self.speech = bytearray(frag["pcm"] + gap) + self.speech
+                    self.speech_ms += frag["speech_ms"] + 200
+                    self.voiced_ms += frag["voiced_ms"]
+                    self.item_id = frag["item_id"]
+                    self.merge_count += 1
+                    log(f"merged fragment voiced={frag['voiced_ms']}ms "
+                        f"into new speech (#{self.merge_count})")
+                else:
                     self.item_id = "item_" + uuid.uuid4().hex[:24]
-                    if self.response_active:
-                        self.interrupt.set()  # barge-in
                     self.ws.send_json({
                         "type": "input_audio_buffer.speech_started",
                         "event_id": eid(), "item_id": self.item_id,
                         "audio_start_ms": self.audio_ms - VAD_PREFIX_MS})
-                    log("speech_started")
+                if self.response_active:
+                    self.interrupt.set()  # barge-in
+                log(f"speech_started rms={rms:.0f} "
+                    f"thr={start_thr:.0f}/{cont_thr:.0f} "
+                    f"noise={self.noise_rms:.0f}")
             else:
-                self.speech += frame
-                self.speech_ms += FRAME_MS
-                self.silence_ms = 0 if loud else self.silence_ms + FRAME_MS
-                if (self.silence_ms >= VAD_SILENCE_MS
-                        or self.speech_ms >= MAX_UTTERANCE_MS):
-                    self.commit_speech()
+                # Track the noise floor only on non-speech frames.
+                self.noise_rms = 0.98 * self.noise_rms + 0.02 * rms
+        else:
+            self.speech += frame
+            self.speech_ms += FRAME_MS
+            if rms > cont_thr:
+                self.silence_ms = 0
+                self.voiced_ms += FRAME_MS
+                self.rms_max = max(self.rms_max, rms)
+                self.rms_voiced_sum += rms
+                self.rms_voiced_n += 1
+            else:
+                self.silence_ms += FRAME_MS
+            if (self.silence_ms >= VAD_SILENCE_MS
+                    or self.speech_ms >= MAX_UTTERANCE_MS):
+                self.commit_speech()
 
     def commit_speech(self):
+        """End of a speech segment. Short fragments are held briefly
+        for merging instead of being transcribed (or dropped) alone."""
         pcm = bytes(self.speech)
-        item_id, speech_ms = self.item_id, self.speech_ms
+        item_id, speech_ms, voiced_ms = (self.item_id, self.speech_ms,
+                                         self.voiced_ms)
+        stats = (f"voiced={voiced_ms}ms total={speech_ms}ms "
+                 f"rms_max={self.rms_max:.0f} "
+                 f"rms_mean={self.rms_voiced_sum / max(1, self.rms_voiced_n):.0f} "
+                 f"noise={self.noise_rms:.0f}")
         self.in_speech = False
         self.speech = bytearray()
         self.pre.clear()
-        if speech_ms - self.silence_ms < MIN_SPEECH_MS:
-            log(f"discarding too-short speech ({speech_ms}ms)")
+        # Hold short fragments for merging, but once merged and reasonably
+        # long, finalize at once instead of adding another wait.
+        if (voiced_ms < SHORT_FRAGMENT_MS
+                and not (self.merge_count >= 1 and voiced_ms >= 600)
+                and speech_ms < MAX_UTTERANCE_MS):
+            self.fragment = {"pcm": pcm, "item_id": item_id,
+                             "speech_ms": speech_ms, "voiced_ms": voiced_ms,
+                             "stats": stats}
+            log(f"holding fragment {stats}; merge wait {MERGE_WAIT_MS}ms")
+            self.fragment_timer = threading.Timer(
+                MERGE_WAIT_MS / 1000, self._flush_fragment)
+            self.fragment_timer.daemon = True
+            self.fragment_timer.start()
+            return
+        self.merge_count = 0
+        self._finalize(pcm, item_id, speech_ms, voiced_ms, stats)
+
+    def _flush_fragment(self):
+        with self.vad_lock:
+            frag, self.fragment = self.fragment, None
+            self.fragment_timer = None
+            if frag is None or self.in_speech:
+                return  # merged already, or speech in progress owns it
+            if frag["voiced_ms"] < MIN_SPEECH_MS:
+                log(f"discarding too-short fragment {frag['stats']}")
+                return
+            log(f"flushing fragment {frag['stats']}")
+            self._finalize(frag["pcm"], frag["item_id"], frag["speech_ms"],
+                           frag["voiced_ms"], frag["stats"])
+
+    def _finalize(self, pcm, item_id, speech_ms, voiced_ms, stats):
+        if voiced_ms < MIN_SPEECH_MS:
+            log(f"discarding too-short speech {stats}")
             return
         send = self.ws.send_json
         send({"type": "input_audio_buffer.speech_stopped", "event_id": eid(),
@@ -551,7 +673,7 @@ class RealtimeSession:
                        "role": "user",
                        "content": [{"type": "input_audio",
                                     "transcript": None}]}})
-        log(f"speech committed {speech_ms}ms, transcribing")
+        log(f"speech committed {stats}, transcribing")
         threading.Thread(target=self._transcribe_and_respond,
                          args=(pcm, item_id), daemon=True).start()
 
@@ -594,13 +716,27 @@ class RealtimeSession:
             self.ws.send_json({"type": "session.updated", "event_id": eid(),
                                "session": session_obj(self.model, self.voice)})
         elif t == "input_audio_buffer.clear":
-            self.speech = bytearray()
-            self.in_speech = False
+            with self.vad_lock:
+                self.speech = bytearray()
+                self.in_speech = False
+                self.fragment = None
+                if self.fragment_timer:
+                    self.fragment_timer.cancel()
+                    self.fragment_timer = None
             self.ws.send_json({"type": "input_audio_buffer.cleared",
                                "event_id": eid()})
         elif t == "input_audio_buffer.commit":
-            if self.in_speech:
-                self.commit_speech()
+            with self.vad_lock:
+                if self.in_speech:
+                    self.commit_speech()
+                if self.fragment is not None and not self.in_speech:
+                    if self.fragment_timer:
+                        self.fragment_timer.cancel()
+                        self.fragment_timer = None
+                    frag, self.fragment = self.fragment, None
+                    self._finalize(frag["pcm"], frag["item_id"],
+                                   frag["speech_ms"], frag["voiced_ms"],
+                                   frag["stats"])
         elif t == "conversation.item.create":
             item = ev.get("item", {}) or {}
             text = ""
